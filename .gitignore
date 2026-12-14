@@ -1,0 +1,11 @@
+# Generated, contains local project names / session ids / costs
+data/
+dashboard.html
+
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local Claude Code settings / harness state
+.claude/settings.local.json
+.claude/.cc-writes/

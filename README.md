@@ -1,0 +1,30 @@
+# Claude usage dashboard
+
+Local token + cost tracker for Claude Code. Reads session transcripts in `~/.claude/projects` (read-only), dedupes per API request, prices with `pricing.json`, renders `dashboard.html`. Nothing leaves the machine.
+
+## Run
+
+```bash
+python3 -I collect.py                        # update store from new/changed transcripts + summary
+python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its own store (testing)
+```
+
+## Notes
+
+- One API request is logged several times (streaming partials, resumed sessions). Dedupe key = `message.id | requestId`, keeping the copy with the most output tokens.
+- Subagent and workflow transcripts live in nested folders (`<session>/subagents/…`) and are billed too; they are included.
+- Costs are estimates (list price x multiplier), not your actual bill.
+- `pricing.json`: USD per million tokens per model, `multiplier` (applied to every $), `fast_mode_multiplier`, optional `long_context` tier. Cost is computed at report time, so editing it re-prices all history. Models missing from it are counted in tokens, left out of $, and flagged with a warning.
+- Side calls: Claude Code also bills helper calls it never logs as requests (can be a sizeable share of $). It saves its `/usage` totals as `cost-state` lines in each transcript; the gap between those totals and the logged requests is added as "side calls", booked on the days of that process's requests. Per process the result matches Claude Code's own $ within a cent. A session still running has no saved total yet, so it shows logged requests only until it saves one.
+- Store (`data/`): `usage.jsonl` (one line per request), `snapshots.jsonl` (Claude Code's saved `/usage` totals per process), `state.json` (size + mtime per transcript; unchanged files are skipped). Records stay when Claude Code prunes old transcripts. Deleting `state.json` makes the next run re-read every transcript (the store is kept and merged). A corrupt store or a store built from another `--root` stops the run without touching it.
+- Generated files (`data/`, `dashboard.html`) are gitignored: they contain local project names, session ids and costs.
+
+## Phases
+
+- [x] 1. Parser — scan, dedupe, per-model token totals
+- [x] 2. Pricing — `pricing.json`, cost calc, period summary
+- [x] 3. Store + incremental — `data/usage.jsonl`, `data/snapshots.jsonl`, `data/state.json`
+- [ ] 4. Dashboard v1 — tiles, tables, range filter
+- [ ] 5. Dashboard v2 — charts, light/dark
+- [ ] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
+- [ ] 7. Settings — sandbox write allow + Bash allow rule

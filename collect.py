@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Claude Code usage collector.
+
+Reads Claude Code session transcripts under ~/.claude/projects (read-only),
+dedupes per API request, and reports token usage and estimated cost.
+
+Phase 1: scan + dedupe + per-model token totals. Writes nothing.
+Phase 2: price records with pricing.json at report time; period / project / kind summary.
+         Side calls: Claude Code saves its /usage totals ("cost-state" lines) and they
+         include helper calls never logged as requests; the gap is added as "side" records.
+Phase 3: persistent store in data/ (usage.jsonl, snapshots.jsonl, state.json). Only new or
+         changed transcripts are read; records survive when Claude Code prunes transcripts.
+
+Run: python3 -I collect.py [--root DIR] [--out DIR]
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
+DEFAULT_OUT = os.path.join(HERE, "data")
+PRICING_PATH = os.path.join(HERE, "pricing.json")
+STORE_VERSION = 1
+USAGE_FILE, SNAPSHOT_FILE, STATE_FILE = "usage.jsonl", "snapshots.jsonl", "state.json"
+SKIP_MODELS = {"<synthetic>"}
+TOKEN_FIELDS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+GAP_FIELDS = TOKEN_FIELDS + ("web_search",)
+# Some providers prefix model ids with a region / vendor: us.anthropic.claude-opus-5-5
+MODEL_PREFIXES = ("global.", "us.", "eu.", "apac.", "anthropic.")
+KINDS = ("main", "subagent", "workflow", "side")
+KIND_LABELS = {"side": "side calls"}
+
+
+# ---------------------------------------------------------------- scanning
+
+
+def iter_transcripts(root):
+    """Yield every *.jsonl under root, including nested subagent/workflow logs."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name.endswith(".jsonl"):
+                yield os.path.join(dirpath, name)
+
+
+def kind_from_path(path):
+    parts = path.split(os.sep)
+    if "workflows" in parts:
+        return "workflow"
+    if "subagents" in parts:
+        return "subagent"
+    return "main"
+
+
+def _int(value):
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def parse_entry(line):
+    """Return a usage record for one transcript line, or None if not billable."""
+    if '"usage"' not in line:
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("type") != "assistant":
+        return None
+    msg = d.get("message")
+    if not isinstance(msg, dict):
+        return None
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    model = msg.get("model") or "unknown"
+    if model in SKIP_MODELS:
+        return None
+
+    msg_id, req_id = msg.get("id"), d.get("requestId")
+    key = f"{msg_id}|{req_id}" if (msg_id or req_id) else d.get("uuid")
+    if not key:
+        return None
+
+    # Cache writes: split by TTL when the transcript has it; any remainder -> 5m.
+    cw_total = _int(usage.get("cache_creation_input_tokens"))
+    split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+    cw_1h = _int(split.get("ephemeral_1h_input_tokens"))
+    cw_5m = _int(split.get("ephemeral_5m_input_tokens"))
+    cw_5m += max(0, cw_total - cw_5m - cw_1h)
+
+    stu = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), dict) else {}
+
+    return {
+        "key": key,
+        "ts": d.get("timestamp") or "",
+        "session": d.get("sessionId") or d.get("session_id") or "",
+        "cwd": d.get("cwd") or "",
+        "sidechain": bool(d.get("isSidechain")),
+        "model": model,
+        "speed": usage.get("speed") or "standard",
+        "web_search": _int(stu.get("web_search_requests")),
+        "input": _int(usage.get("input_tokens")),
+        "output": _int(usage.get("output_tokens")),
+        "cache_write_5m": cw_5m,
+        "cache_write_1h": cw_1h,
+        "cache_read": _int(usage.get("cache_read_input_tokens")),
+    }
+
+
+def _better(new, old):
+    """Streaming writes partial copies of a request; the final one has the most output.
+
+    Ties (same request copied into a resumed / forked session file) go to the
+    earliest copy, then the lowest session id, so the winner never depends on
+    the order files are read in (full scan vs incremental run).
+    """
+    rn = (new["output"], sum(new[f] for f in TOKEN_FIELDS))
+    ro = (old["output"], sum(old[f] for f in TOKEN_FIELDS))
+    if rn != ro:
+        return rn > ro
+    order = ("ts", "session", "kind", "project_dir")
+    return tuple(new[k] for k in order) < tuple(old[k] for k in order)
+
+
+def encode_dir(path):
+    """Claude Code names project folders by replacing non-alphanumerics with '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def project_labels(cwds_by_dir):
+    """Map project folder -> readable label (project root path relative to ~)."""
+    home = os.path.expanduser("~")
+    labels = {}
+    for pdir, cwds in cwds_by_dir.items():
+        root_cwd = next((c for c in sorted(cwds, key=len) if encode_dir(c) == pdir), None)
+        if root_cwd is None:
+            labels[pdir] = pdir
+        elif root_cwd == home:
+            labels[pdir] = "~"
+        elif root_cwd.startswith(home + os.sep):
+            labels[pdir] = os.path.relpath(root_cwd, home)
+        else:
+            labels[pdir] = root_cwd
+    return labels
+
+
+def parse_cost_state(line):
+    """Claude Code's saved /usage totals ("cost-state" line), or None.
+
+    One snapshot covers one Claude Code process and is cumulative: later
+    snapshots of the same process include everything in earlier ones.
+    """
+    if '"cost-state"' not in line:
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("type") != "cost-state" or not isinstance(d.get("modelUsage"), dict):
+        return None
+    models = defaultdict(Counter)
+    for name, u in d["modelUsage"].items():
+        model = re.sub(r"\[[^\]]*\]$", "", name)  # claude-opus-5-5[1m] -> claude-opus-5-5
+        if not isinstance(u, dict) or model in SKIP_MODELS:
+            continue
+        cw_1h = _int(u.get("cacheCreationEphemeral1hInputTokens"))
+        cw_5m = _int(u.get("cacheCreationEphemeral5mInputTokens"))
+        cw_5m += max(0, _int(u.get("cacheCreationInputTokens")) - cw_5m - cw_1h)
+        t = models[model]
+        t["input"] += _int(u.get("inputTokens"))
+        t["output"] += _int(u.get("outputTokens"))  # includes thinking, like transcripts
+        t["cache_write_5m"] += cw_5m
+        t["cache_write_1h"] += cw_1h
+        t["cache_read"] += _int(u.get("cacheReadInputTokens"))
+        t["web_search"] += _int(u.get("webSearchRequests"))
+    start = d.get("startTime")
+    return {
+        "session": d.get("sessionId") or "",
+        "start": start if _num(start) else None,
+        "usd": d.get("totalCostUSD") if _num(d.get("totalCostUSD")) else 0,
+        "models": {m: dict(t) for m, t in models.items()},
+    }
+
+
+def _snap_better(new, old):
+    """Snapshots are cumulative: the biggest is the latest. Ties break on content."""
+    size = lambda s: (s["usd"], sum(sum(t.values()) for t in s["models"].values()))
+    if size(new) != size(old):
+        return size(new) > size(old)
+    return (new["session"], new["project_dir"]) < (old["session"], old["project_dir"])
+
+
+def merge_snapshot(snapshots, snap):
+    """Keep the latest snapshot per process; remember every session id it was saved under."""
+    proc = snap["start"] if snap["start"] is not None else snap["session"]
+    old = snapshots.get(proc)
+    sessions = (old["sessions"] if old else set()) | snap.get("sessions", set()) | {snap["session"]}
+    if old is None or _snap_better(snap, old):
+        snapshots[proc] = snap
+    snapshots[proc]["sessions"] = sessions
+
+
+def apply_labels(records, snapshots):
+    """Set "project" on every record / snapshot from the cwds seen in that project folder."""
+    cwds_by_dir = defaultdict(set)
+    for r in records.values():
+        if r["cwd"]:
+            cwds_by_dir[r["project_dir"]].add(r["cwd"])
+    labels = project_labels(cwds_by_dir)
+    for item in list(records.values()) + list(snapshots.values()):
+        item["project"] = labels.get(item["project_dir"], item["project_dir"])
+
+
+def scan(root, records=None, snapshots=None, state=None):
+    """Merge transcripts under root into records / snapshots; return (records, snapshots, stats).
+
+    records: logged API requests, deduped across all files (key -> record).
+    snapshots: latest cost-state per Claude Code process (keyed by process start
+    time), with "sessions" = every session id that process saved a snapshot for.
+    state: optional {relative path: [mtime_ns, size]} of files already merged.
+    Unchanged files are skipped; the dict is updated in place (gone files dropped).
+    """
+    records = {} if records is None else records
+    snapshots = {} if snapshots is None else snapshots
+    stats = Counter()
+    seen = set()
+    for path in iter_transcripts(root):
+        stats["files"] += 1
+        rel = os.path.relpath(path, root)
+        seen.add(rel)
+        parts = rel.split(os.sep)
+        pdir = parts[0] if len(parts) > 1 else "(root)"
+        kind = kind_from_path(rel)
+        try:
+            st = os.stat(path)
+            sig = [st.st_mtime_ns, st.st_size]
+            if state is not None and state.get(rel) == sig:
+                stats["unchanged"] += 1
+                continue
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            stats["unreadable"] += 1
+            continue
+        stats["read"] += 1
+        with fh:
+            for line in fh:
+                rec = parse_entry(line)
+                if rec is None:
+                    snap = parse_cost_state(line)
+                    if snap is not None:
+                        stats["cost_states"] += 1
+                        snap["project_dir"] = pdir
+                        merge_snapshot(snapshots, snap)
+                    continue
+                stats["entries"] += 1
+                rec["project_dir"] = pdir
+                rec["kind"] = kind
+                old = records.get(rec["key"])
+                if old is None or _better(rec, old):
+                    records[rec["key"]] = rec
+        if state is not None:
+            state[rel] = sig  # stat taken before reading: a file that grew meanwhile is re-read next run
+    if state is not None:
+        for rel in set(state) - seen:
+            del state[rel]
+            stats["gone"] += 1
+    apply_labels(records, snapshots)
+    stats["unique"] = len(records)
+    stats["processes"] = len(snapshots)
+    return records, snapshots, stats
+
+
+# ---------------------------------------------------------------- store
+
+
+class StoreError(Exception):
+    pass
+
+
+def _read_jsonl(path, required):
+    items = []
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                item = None
+            if not isinstance(item, dict) or any(k not in item for k in required):
+                raise StoreError(f"{path}:{n}: unreadable record. Store left untouched; fix or move it away.")
+            items.append(item)
+    return items
+
+
+def load_store(out, root):
+    """Return (records, snapshots, state) saved in out/; empty ones when there is no store yet."""
+    usage_path = os.path.join(out, USAGE_FILE)
+    snap_path = os.path.join(out, SNAPSHOT_FILE)
+    state_path = os.path.join(out, STATE_FILE)
+    if not os.path.exists(usage_path):
+        return {}, {}, {}
+    records = {r["key"]: r for r in _read_jsonl(usage_path, ("key", "ts", "session", "cwd", "model", "speed",
+                                                             "project_dir", "kind") + GAP_FIELDS)}
+    snapshots = {}
+    if os.path.exists(snap_path):
+        for s in _read_jsonl(snap_path, ("session", "start", "usd", "models", "project_dir", "sessions")):
+            s["sessions"] = set(s["sessions"])
+            merge_snapshot(snapshots, s)
+    state = {}
+    if os.path.exists(state_path) and os.path.exists(snap_path):  # state is only valid with its data
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+        except ValueError:
+            raise StoreError(f"{state_path}: not valid JSON. Delete it to re-read all transcripts.")
+        if saved.get("version") != STORE_VERSION:
+            raise StoreError(f"{state_path}: store version {saved.get('version')}, expected {STORE_VERSION}.")
+        if saved.get("root") != root:
+            raise StoreError(f"{out} was built from {saved.get('root')}, not {root}. Use --out for another root.")
+        state = saved.get("files") or {}
+    return records, snapshots, state
+
+
+def _write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def save_store(out, root, records, snapshots, state):
+    """Write the store. Each file is replaced atomically; state goes last, so an
+    interrupted save only means some transcripts are read again next run."""
+    os.makedirs(out, exist_ok=True)
+    derived = ("project",)  # recomputed on every run
+    recs = sorted(records.values(), key=lambda r: (r["ts"], r["key"]))
+    _write_atomic(os.path.join(out, USAGE_FILE), "".join(
+        json.dumps({k: v for k, v in r.items() if k not in derived}, sort_keys=True) + "\n" for r in recs))
+    snaps = sorted(snapshots.values(), key=lambda s: (str(s["start"]), s["session"]))
+    _write_atomic(os.path.join(out, SNAPSHOT_FILE), "".join(
+        json.dumps({**{k: v for k, v in s.items() if k not in derived}, "sessions": sorted(s["sessions"])},
+                   sort_keys=True) + "\n" for s in snaps))
+    _write_atomic(os.path.join(out, STATE_FILE), json.dumps(
+        {"version": STORE_VERSION, "root": root, "files": dict(sorted(state.items()))}, indent=1) + "\n")
+
+
+def _iso_from_ms(ms):
+    try:
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def side_records(records, snapshots):
+    """Usage Claude Code billed but never logged as a request (helper calls).
+
+    Per process: gap = saved /usage totals minus its logged requests, per model
+    and token type (never below 0). The gap is booked on the days the process
+    logged requests, split by request count, so it lands in the right periods
+    and projects. A process with no logged requests is booked at its start time.
+    Returns synthetic records (kind "side", aggregate=True) keyed like records.
+    """
+    by_session = defaultdict(list)
+    for r in records.values():
+        by_session[r["session"]].append(r)
+    out = {}
+    for proc, snap in snapshots.items():
+        logged = [r for s in sorted(snap["sessions"]) for r in by_session.get(s, ())]
+        have = defaultdict(Counter)
+        for r in logged:
+            for f in GAP_FIELDS:
+                have[r["model"]][f] += r[f]
+        gaps = {}
+        for model, t in snap["models"].items():
+            gap = {f: max(0, t.get(f, 0) - have[model][f]) for f in GAP_FIELDS}
+            if any(gap.values()):
+                gaps[model] = gap
+        if not gaps:
+            continue
+
+        by_day = defaultdict(list)
+        for r in logged:
+            by_day[local_day(r["ts"])].append(r)
+        anchors = []  # (ts, weight, session, project_dir, project)
+        for rs in sorted(by_day.values(), key=lambda rs: max(r["ts"] for r in rs)):
+            top = Counter((r["session"], r["project_dir"], r["project"]) for r in rs).most_common(1)[0][0]
+            anchors.append((max(r["ts"] for r in rs), len(rs)) + top)
+        if not anchors:
+            anchors = [(_iso_from_ms(snap["start"]), 1, snap["session"], snap["project_dir"], snap["project"])]
+
+        weight = sum(a[1] for a in anchors)
+        for model, gap in gaps.items():
+            booked = Counter()
+            cum = 0
+            for ts, w, session, pdir, project in anchors:
+                cum += w  # cumulative rounding: parts add up exactly to the gap
+                part = {f: round(gap[f] * cum / weight) - booked[f] for f in GAP_FIELDS}
+                booked.update(part)
+                if not any(part.values()):
+                    continue
+                key = f"side|{proc}|{ts}|{model}"
+                out[key] = {
+                    "key": key, "ts": ts, "session": session, "cwd": "", "sidechain": False,
+                    "model": model, "speed": "standard", **part,
+                    "project_dir": pdir, "kind": "side", "project": project, "aggregate": True,
+                }
+    return out
+
+
+# ---------------------------------------------------------------- pricing
+
+
+def _num(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_pricing(path=PRICING_PATH):
+    """Load pricing.json (USD per million tokens). Raises ValueError on a malformed file."""
+    with open(path, encoding="utf-8") as fh:
+        pricing = json.load(fh)
+    for key in ("multiplier", "fast_mode_multiplier"):
+        if not _num(pricing.get(key)):
+            raise ValueError(f"{path}: '{key}' must be a number")
+    models = pricing.get("models")
+    if not isinstance(models, dict):
+        raise ValueError(f"{path}: 'models' must be an object")
+    for name, rates in models.items():
+        missing = [f for f in TOKEN_FIELDS if not _num(rates.get(f))]
+        if missing:
+            raise ValueError(f"{path}: model '{name}' missing rates: {', '.join(missing)}")
+        lc = rates.get("long_context")
+        if lc is not None and not (_num(lc.get("threshold")) and _num(lc.get("input")) and rates["input"] > 0):
+            raise ValueError(f"{path}: model '{name}' long_context needs numeric 'threshold' and 'input'")
+    return pricing
+
+
+def model_rates(model, models):
+    """Exact match first, then strip region / vendor prefixes one at a time."""
+    name = model
+    while name not in models:
+        prefix = next((p for p in MODEL_PREFIXES if name.startswith(p)), None)
+        if prefix is None:
+            return None
+        name = name[len(prefix):]
+    return models[name]
+
+
+def prompt_tokens(rec):
+    """Total input side of one request: uncached input + cache writes + cache reads."""
+    return rec["input"] + rec["cache_write_5m"] + rec["cache_write_1h"] + rec["cache_read"]
+
+
+def record_cost(rec, pricing):
+    """Estimated USD for one request, or None when its model is not in pricing.json."""
+    rates = model_rates(rec["model"], pricing["models"])
+    if rates is None:
+        return None
+    lc = rates.get("long_context")
+    # Aggregates (side calls) sum many requests, so their size says nothing about one prompt.
+    if lc and not rec.get("aggregate") and prompt_tokens(rec) > lc["threshold"]:
+        # Long-context tier: explicit rates win; others (cache) scale like input.
+        ratio = lc["input"] / rates["input"]
+        rates = {f: lc[f] if _num(lc.get(f)) else rates[f] * ratio for f in TOKEN_FIELDS}
+    usd = sum(rec[f] * rates[f] for f in TOKEN_FIELDS) / 1e6
+    if rec["speed"] == "fast":
+        usd *= pricing["fast_mode_multiplier"]
+    return usd * pricing["multiplier"]
+
+
+# ---------------------------------------------------------------- reporting
+
+
+def fmt_tokens(n):
+    for unit, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if n >= size:
+            return f"{n / size:.2f}{unit}"
+    return str(n)
+
+
+def fmt_usd(x):
+    return f"${x:,.2f}"
+
+
+def fmt_pct(part, whole):
+    return f"{100 * part / whole:.1f}%" if whole else "-"
+
+
+def local_day(ts):
+    """ISO UTC timestamp -> date in the local timezone (None if unparseable)."""
+    try:
+        return datetime.fromisoformat(ts).astimezone().date()
+    except (TypeError, ValueError):
+        return None
+
+
+def tally(rows):
+    """Sum requests, tokens and priced cost over (record, cost) rows."""
+    t = Counter()
+    for rec, cost in rows:
+        t["records"] += 1
+        if not rec.get("aggregate"):
+            t["requests"] += 1
+        for f in TOKEN_FIELDS:
+            t[f] += rec[f]
+        if cost is None:
+            t["unpriced"] += 1
+        else:
+            t["cost"] += cost
+    t["tokens"] = sum(t[f] for f in TOKEN_FIELDS)
+    return t
+
+
+def print_table(title, header, rows):
+    """Plain-text table: first column left-aligned, rest right-aligned. None row = separator."""
+    cells = [header] + [r for r in rows if r is not None]
+    widths = [max(len(c[i]) for c in cells) for i in range(len(header))]
+
+    def line(row):
+        return "  ".join(c.ljust(w) if i == 0 else c.rjust(w) for i, (c, w) in enumerate(zip(row, widths)))
+
+    print(title)
+    print(line(header))
+    rule = "-" * len(line(header))
+    print(rule)
+    for r in rows:
+        print(rule if r is None else line(r))
+    print()
+
+
+def print_summary(records, stats, pricing, today=None):
+    today = today or datetime.now().astimezone().date()
+    week_start = today - timedelta(days=6)
+    month_start = today.replace(day=1)
+    rows = [(r, record_cost(r, pricing), local_day(r["ts"])) for r in records.values()]
+
+    def within(start):
+        return [(r, c) for r, c, d in rows if d is not None and start <= d <= today]
+
+    everything = [(r, c) for r, c, _ in rows]
+    month = within(month_start)
+
+    stamps = sorted(r["ts"] for r in records.values() if r["ts"])
+    span = f"{stamps[0][:10]} -> {stamps[-1][:10]}" if stamps else "no data"
+    tz = datetime.now().astimezone().tzname()
+    gone = f", {stats['gone']:,} gone (kept in store)" if stats["gone"] else ""
+    print(f"Transcripts: {stats['files']:,} files ({stats['read']:,} read, {stats['unchanged']:,} unchanged{gone})."
+          f"  Store: {stats['unique']:,} requests (+{stats['new']:,} new), {stats['processes']:,} processes  ({span})")
+    if stats["unreadable"]:
+        print(f"Unreadable files skipped: {stats['unreadable']}")
+    print(f"Estimate = list price x multiplier {pricing['multiplier']:g}, not your actual bill. Dates in local time ({tz}).")
+    side_usd = sum(c for r, c in everything if r["kind"] == "side" and c is not None)
+    all_usd = sum(c for _, c in everything if c is not None)
+    print(f"Includes side calls Claude Code bills but never logs as requests (gap to its saved /usage totals,"
+          f" {stats['processes']:,} processes): {fmt_usd(side_usd)} = {fmt_pct(side_usd, all_usd)} of all-time.")
+    if stats["no_snapshot"]:
+        print(f"{stats['no_snapshot']:,} session(s) have no saved /usage total yet (e.g. still running): logged requests only.")
+    print()
+
+    # Periods
+    periods = (
+        (f"today {today}", within(today)),
+        (f"last 7 days {week_start}..{today:%m-%d}", within(week_start)),
+        (f"month-to-date {month_start}..{today:%m-%d}", month),
+        ("all-time", everything),
+    )
+    out = []
+    for label, sel in periods:
+        t = tally(sel)
+        out.append([label, f"{t['requests']:,}", fmt_usd(t["cost"]), fmt_tokens(t["tokens"]),
+                    fmt_tokens(t["input"]), fmt_tokens(t["output"]),
+                    fmt_tokens(t["cache_write_5m"] + t["cache_write_1h"]), fmt_tokens(t["cache_read"])])
+    print_table("Cost by period",
+                ["period", "requests", "cost", "tokens", "input", "output", "cache write", "cache read"], out)
+
+    # Top projects this month
+    month_total = tally(month)
+    by_project = defaultdict(list)
+    for r, c in month:
+        by_project[r["project"]].append((r, c))
+    ranked = sorted(((p, tally(sel)) for p, sel in by_project.items()),
+                    key=lambda pt: (-pt[1]["cost"], -pt[1]["tokens"], pt[0]))
+    out = [[p, f"{t['requests']:,}", fmt_tokens(t["tokens"]), fmt_usd(t["cost"]),
+            fmt_pct(t["cost"], month_total["cost"])] for p, t in ranked[:5]]
+    if len(ranked) > 5:
+        rest = Counter()
+        for _, t in ranked[5:]:
+            rest.update(t)
+        out.append([f"({len(ranked) - 5} more)", f"{rest['requests']:,}", fmt_tokens(rest["tokens"]),
+                    fmt_usd(rest["cost"]), fmt_pct(rest["cost"], month_total["cost"])])
+    print_table(f"Top 5 projects, month-to-date ({len(ranked)} active)",
+                ["project", "requests", "tokens", "cost", "share"], out or [["(no usage this month)", "", "", "", ""]])
+
+    # Main session vs subagent / workflow
+    def by_kind(sel):
+        t = {k: tally([(r, c) for r, c in sel if r["kind"] == k]) for k in KINDS}
+        return t, tally(sel)["cost"]
+
+    mk, m_total = by_kind(month)
+    ak, a_total = by_kind(everything)
+    out = [[KIND_LABELS.get(k, k), fmt_usd(mk[k]["cost"]), fmt_pct(mk[k]["cost"], m_total),
+            fmt_usd(ak[k]["cost"]), fmt_pct(ak[k]["cost"], a_total)] for k in KINDS]
+    m_nested = mk["subagent"]["cost"] + mk["workflow"]["cost"]
+    a_nested = ak["subagent"]["cost"] + ak["workflow"]["cost"]
+    out += [None, ["subagent + workflow", fmt_usd(m_nested), fmt_pct(m_nested, m_total),
+                   fmt_usd(a_nested), fmt_pct(a_nested, a_total)]]
+    print_table("Main session vs subagent / workflow (side calls = unlogged helper calls)",
+                ["kind", "month-to-date", "share", "all-time", "share"], out)
+
+    # Per model, all-time
+    by_model = defaultdict(list)
+    for r, c in everything:
+        by_model[r["model"]].append((r, c))
+    model_tallies = sorted(((m, tally(sel)) for m, sel in by_model.items()),
+                           key=lambda mt: (-mt[1]["requests"], mt[0]))
+
+    def model_row(name, t):
+        cost = "unpriced" if t["unpriced"] == t["records"] else fmt_usd(t["cost"])
+        return [name, f"{t['requests']:,}"] + [fmt_tokens(t[f]) for f in TOKEN_FIELDS] + [cost]
+
+    total = tally(everything)
+    out = [model_row(m, t) for m, t in model_tallies] + [None, model_row("total", total)]
+    print_table("By model, all-time", ["model", "requests"] + list(TOKEN_FIELDS) + ["cost"], out)
+
+    # Unknown models: tokens are in every table above, cost is not.
+    unpriced = [(m, t) for m, t in model_tallies if t["unpriced"]]
+    if unpriced:
+        names = ", ".join(f"{m} ({fmt_tokens(t['tokens'])} tokens)" for m, t in unpriced)
+        print(f"WARNING: unpriced models (not in pricing.json): {names}.")
+        print("Their tokens are counted; their cost is left out of every $ figure. Add them to pricing.json.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Claude Code usage collector")
+    ap.add_argument("--root", default=DEFAULT_ROOT, help="transcripts folder (default ~/.claude/projects)")
+    ap.add_argument("--out", default=DEFAULT_OUT, help="store folder (default data/ next to collect.py)")
+    args = ap.parse_args(argv)
+
+    root, out = os.path.realpath(args.root), os.path.abspath(args.out)
+    if not os.path.isdir(root):
+        print(f"Transcripts folder not found: {root}", file=sys.stderr)
+        return 1
+    try:
+        pricing = load_pricing()
+    except (OSError, ValueError) as e:
+        print(f"Cannot load pricing: {e}", file=sys.stderr)
+        return 1
+    try:
+        records, snapshots, state = load_store(out, root)
+    except (OSError, StoreError) as e:
+        print(f"Cannot load store: {e}", file=sys.stderr)
+        return 1
+
+    before = len(records)
+    records, snapshots, stats = scan(root, records, snapshots, state)
+    stats["new"] = len(records) - before
+    status = 0
+    try:
+        save_store(out, root, records, snapshots, state)
+    except OSError as e:
+        print(f"WARNING: store not saved ({e}); numbers below are still complete for this run.", file=sys.stderr)
+        status = 1
+
+    covered = set().union(*(s["sessions"] for s in snapshots.values()))
+    stats["no_snapshot"] = len({r["session"] for r in records.values()} - covered)
+    print_summary({**records, **side_records(records, snapshots)}, stats, pricing)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
