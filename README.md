@@ -13,6 +13,8 @@ python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its ow
 open dashboard.html                          # works offline
 ```
 
+Inside Claude Code, `/claude-usage` (a personal skill in `~/.claude/skills/claude-usage/`, not in this repo) runs the collector, summarises the numbers and points to the dashboard.
+
 `dashboard.html` is written next to the store folder (repo root by default). It is self-contained: inline CSS/JS, data embedded as JSON, no network. Tiles for today / 7 days / month-to-date / all-time, then a 7/30/90/all range filter that scopes everything below it: cost and per-day average, daily cost by model (stacked columns, hover or arrow keys for a day's breakdown, table view), tokens vs cost by token type, main session vs subagent / workflow / side calls, and tables by project, top sessions and model. Light and dark follow the system theme. The page's markup and script live in `dashboard_template.html`.
 
 ## Notes
@@ -32,5 +34,5 @@ open dashboard.html                          # works offline
 - [x] 3. Store + incremental — `data/usage.jsonl`, `data/snapshots.jsonl`, `data/state.json`
 - [x] 4. Dashboard v1 — tiles, tables, range filter
 - [x] 5. Dashboard v2 — charts, light/dark
-- [ ] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
+- [x] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
 - [ ] 7. Settings — sandbox write allow + Bash allow rule
