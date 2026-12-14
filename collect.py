@@ -459,8 +459,8 @@ def prompt_tokens(rec):
     return rec["input"] + rec["cache_write_5m"] + rec["cache_write_1h"] + rec["cache_read"]
 
 
-def record_cost(rec, pricing):
-    """Estimated USD for one request, or None when its model is not in pricing.json."""
+def _request_rates(rec, pricing):
+    """USD per MTok per token field for this request, or None when its model is unpriced."""
     rates = model_rates(rec["model"], pricing["models"])
     if rates is None:
         return None
@@ -470,10 +470,27 @@ def record_cost(rec, pricing):
         # Long-context tier: explicit rates win; others (cache) scale like input.
         ratio = lc["input"] / rates["input"]
         rates = {f: lc[f] if _num(lc.get(f)) else rates[f] * ratio for f in TOKEN_FIELDS}
+    return rates
+
+
+def record_cost(rec, pricing):
+    """Estimated USD for one request, or None when its model is not in pricing.json."""
+    rates = _request_rates(rec, pricing)
+    if rates is None:
+        return None
     usd = sum(rec[f] * rates[f] for f in TOKEN_FIELDS) / 1e6
     if rec["speed"] == "fast":
         usd *= pricing["fast_mode_multiplier"]
     return usd * pricing["multiplier"]
+
+
+def record_cost_parts(rec, pricing):
+    """Estimated USD per token field (same rules as record_cost), or None when unpriced."""
+    rates = _request_rates(rec, pricing)
+    if rates is None:
+        return None
+    k = (pricing["fast_mode_multiplier"] if rec["speed"] == "fast" else 1) * pricing["multiplier"] / 1e6
+    return {f: rec[f] * rates[f] * k for f in TOKEN_FIELDS}
 
 
 # ---------------------------------------------------------------- reporting
@@ -647,30 +664,38 @@ def print_summary(records, stats, pricing, today=None):
 # ---------------------------------------------------------------- dashboard
 
 
-DATA_COLUMNS = ("day", "project", "model", "kind", "requests", "records", "unpriced") + TOKEN_FIELDS + ("cost",)
+COST_TYPES = (("input", ("input",)), ("output", ("output",)),
+              ("cache_write", ("cache_write_5m", "cache_write_1h")), ("cache_read", ("cache_read",)))
+DATA_COLUMNS = (("day", "project", "model", "kind", "session", "requests", "records", "unpriced")
+                + TOKEN_FIELDS + ("cost",) + tuple("cost_" + name for name, _ in COST_TYPES))
 
 
 def dashboard_data(records, stats, pricing, now):
-    """Compact, priced rows for the page: one per (local day, project, model, kind)."""
-    projects, models, agg = {}, {}, {}
+    """Compact, priced rows for the page: one per (local day, project, model, kind, session)."""
+    projects, models, sessions, agg = {}, {}, {}, {}
+    n_tok, n_types = len(TOKEN_FIELDS), len(COST_TYPES)
     for r in records.values():
         day = local_day(r["ts"])
         cost = record_cost(r, pricing)
+        parts = record_cost_parts(r, pricing) or {}
         key = (day.isoformat() if day else None,
                projects.setdefault(r["project"], len(projects)),
                models.setdefault(r["model"], len(models)),
-               KINDS.index(r["kind"]))
+               KINDS.index(r["kind"]),
+               sessions.setdefault(r["session"], len(sessions)))
         a = agg.get(key)
         if a is None:
-            a = agg[key] = [0, 0, 0] + [0] * len(TOKEN_FIELDS) + [0.0]
+            a = agg[key] = [0, 0, 0] + [0] * n_tok + [0.0] + [0.0] * n_types
         a[0] += 0 if r.get("aggregate") else 1
         a[1] += 1
         a[2] += cost is None
         for i, f in enumerate(TOKEN_FIELDS):
             a[3 + i] += r[f]
-        a[-1] += cost or 0.0
+        a[3 + n_tok] += cost or 0.0
+        for i, (_, fields) in enumerate(COST_TYPES):
+            a[4 + n_tok + i] += sum(parts.get(f, 0.0) for f in fields)
     rows = sorted((list(k) + v for k, v in agg.items()),
-                  key=lambda row: (row[0] is None, row[0] or "", row[1], row[2], row[3]))
+                  key=lambda row: (row[0] is None, row[0] or "", row[1], row[2], row[3], row[4]))
     days = [row[0] for row in rows if row[0]]
     names = lambda d: [name for name, _ in sorted(d.items(), key=lambda kv: kv[1])]
     return {
@@ -684,6 +709,7 @@ def dashboard_data(records, stats, pricing, now):
         "projects": names(projects),
         "models": names(models),
         "kinds": [KIND_LABELS.get(k, k) for k in KINDS],
+        "sessions": names(sessions),
         "processes": stats["processes"],
         "no_snapshot": stats["no_snapshot"],
         "rows": rows,
