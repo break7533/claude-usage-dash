@@ -15,6 +15,11 @@ open dashboard.html                          # works offline
 
 Inside Claude Code, `/claude-usage` (a personal skill in `~/.claude/skills/claude-usage/`, not in this repo) runs the collector, summarises the numbers and points to the dashboard.
 
+Personal setup in `~/.claude/settings.json` (not in this repo):
+
+- An allow rule for the exact collector command and sandbox write access to `data/` and `dashboard.html`, so `/claude-usage` works from any project without prompts.
+- A `SessionEnd` hook that runs the collector whenever a Claude Code session ends (`/exit`, `/clear` or `/new`, `/resume`, logout), so the dashboard stays current on its own. Each run appends one line (time, end reason, ok/FAILED) to `data/collect.log`. Remove the hook via `/hooks` to stop it.
+
 `dashboard.html` is written next to the store folder (repo root by default). It is self-contained: inline CSS/JS, data embedded as JSON, no network. Tiles for today / 7 days / month-to-date / all-time, then a 7/30/90/all range filter that scopes everything below it: cost and per-day average, daily cost by model (stacked columns, hover or arrow keys for a day's breakdown, table view), tokens vs cost by token type, main session vs subagent / workflow / side calls, and tables by project, top sessions and model. Light and dark follow the system theme. The page's markup and script live in `dashboard_template.html`.
 
 ## Notes
@@ -35,4 +40,4 @@ Inside Claude Code, `/claude-usage` (a personal skill in `~/.claude/skills/claud
 - [x] 4. Dashboard v1 — tiles, tables, range filter
 - [x] 5. Dashboard v2 — charts, light/dark
 - [x] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
-- [ ] 7. Settings — sandbox write allow + Bash allow rule
+- [x] 7. Settings — sandbox write allow + Bash allow rule + auto-update hook
