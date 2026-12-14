@@ -5,9 +5,13 @@ Local token + cost tracker for Claude Code. Reads session transcripts in `~/.cla
 ## Run
 
 ```bash
-python3 -I collect.py                        # update store from new/changed transcripts + summary
+python3 -I collect.py                        # update store, print summary, write dashboard.html
+python3 -I collect.py --no-html              # same, without the dashboard
 python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its own store (testing)
+open dashboard.html                          # works offline
 ```
+
+`dashboard.html` is written next to the store folder (repo root by default). It is self-contained: inline CSS/JS, data embedded as JSON, no network. Tiles for today / 7 days / month-to-date / all-time, then a 7/30/90/all range filter for the cost, per-day average and the project, model and kind tables. Light and dark follow the system theme. The page's markup and script live in `dashboard_template.html`.
 
 ## Notes
 
@@ -24,7 +28,7 @@ python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its ow
 - [x] 1. Parser — scan, dedupe, per-model token totals
 - [x] 2. Pricing — `pricing.json`, cost calc, period summary
 - [x] 3. Store + incremental — `data/usage.jsonl`, `data/snapshots.jsonl`, `data/state.json`
-- [ ] 4. Dashboard v1 — tiles, tables, range filter
+- [x] 4. Dashboard v1 — tiles, tables, range filter
 - [ ] 5. Dashboard v2 — charts, light/dark
 - [ ] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
 - [ ] 7. Settings — sandbox write allow + Bash allow rule

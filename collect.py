@@ -21,11 +21,13 @@ import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
 DEFAULT_OUT = os.path.join(HERE, "data")
 PRICING_PATH = os.path.join(HERE, "pricing.json")
+TEMPLATE_PATH = os.path.join(HERE, "dashboard_template.html")
 STORE_VERSION = 1
 USAGE_FILE, SNAPSHOT_FILE, STATE_FILE = "usage.jsonl", "snapshots.jsonl", "state.json"
 SKIP_MODELS = {"<synthetic>"}
@@ -477,19 +479,24 @@ def record_cost(rec, pricing):
 # ---------------------------------------------------------------- reporting
 
 
+def _fixed(x, places):
+    """Round half up on the float's exact value, like JS toFixed (dashboard numbers must match)."""
+    return Decimal(x).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
 def fmt_tokens(n):
     for unit, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
         if n >= size:
-            return f"{n / size:.2f}{unit}"
+            return f"{_fixed(n / size, 2)}{unit}"
     return str(n)
 
 
 def fmt_usd(x):
-    return f"${x:,.2f}"
+    return f"${_fixed(x, 2):,}"
 
 
 def fmt_pct(part, whole):
-    return f"{100 * part / whole:.1f}%" if whole else "-"
+    return f"{_fixed(100 * part / whole, 1)}%" if whole else "-"
 
 
 def local_day(ts):
@@ -622,7 +629,8 @@ def print_summary(records, stats, pricing, today=None):
 
     def model_row(name, t):
         cost = "unpriced" if t["unpriced"] == t["records"] else fmt_usd(t["cost"])
-        return [name, f"{t['requests']:,}"] + [fmt_tokens(t[f]) for f in TOKEN_FIELDS] + [cost]
+        reqs = "-" if t["requests"] == 0 and t["records"] else f"{t['requests']:,}"  # side calls only
+        return [name, reqs] + [fmt_tokens(t[f]) for f in TOKEN_FIELDS] + [cost]
 
     total = tally(everything)
     out = [model_row(m, t) for m, t in model_tallies] + [None, model_row("total", total)]
@@ -636,10 +644,67 @@ def print_summary(records, stats, pricing, today=None):
         print("Their tokens are counted; their cost is left out of every $ figure. Add them to pricing.json.")
 
 
+# ---------------------------------------------------------------- dashboard
+
+
+DATA_COLUMNS = ("day", "project", "model", "kind", "requests", "records", "unpriced") + TOKEN_FIELDS + ("cost",)
+
+
+def dashboard_data(records, stats, pricing, now):
+    """Compact, priced rows for the page: one per (local day, project, model, kind)."""
+    projects, models, agg = {}, {}, {}
+    for r in records.values():
+        day = local_day(r["ts"])
+        cost = record_cost(r, pricing)
+        key = (day.isoformat() if day else None,
+               projects.setdefault(r["project"], len(projects)),
+               models.setdefault(r["model"], len(models)),
+               KINDS.index(r["kind"]))
+        a = agg.get(key)
+        if a is None:
+            a = agg[key] = [0, 0, 0] + [0] * len(TOKEN_FIELDS) + [0.0]
+        a[0] += 0 if r.get("aggregate") else 1
+        a[1] += 1
+        a[2] += cost is None
+        for i, f in enumerate(TOKEN_FIELDS):
+            a[3 + i] += r[f]
+        a[-1] += cost or 0.0
+    rows = sorted((list(k) + v for k, v in agg.items()),
+                  key=lambda row: (row[0] is None, row[0] or "", row[1], row[2], row[3]))
+    days = [row[0] for row in rows if row[0]]
+    names = lambda d: [name for name, _ in sorted(d.items(), key=lambda kv: kv[1])]
+    return {
+        "generated": now.strftime("%Y-%m-%d %H:%M"),
+        "tz": now.tzname(),
+        "today": now.date().isoformat(),
+        "first_day": min(days) if days else None,
+        "multiplier": pricing["multiplier"],
+        "currency": pricing.get("currency", "USD"),
+        "columns": list(DATA_COLUMNS),
+        "projects": names(projects),
+        "models": names(models),
+        "kinds": [KIND_LABELS.get(k, k) for k in KINDS],
+        "processes": stats["processes"],
+        "no_snapshot": stats["no_snapshot"],
+        "rows": rows,
+    }
+
+
+def write_dashboard(path, data):
+    """Fill the template with the data (as JSON with no '<', so it can't close the script tag)."""
+    with open(TEMPLATE_PATH, encoding="utf-8") as fh:
+        template = fh.read()
+    if template.count("__USAGE_DATA__") != 1:
+        raise ValueError(f"{TEMPLATE_PATH}: expected one __USAGE_DATA__ placeholder")
+    blob = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
+    _write_atomic(path, template.replace("__USAGE_DATA__", blob))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Claude Code usage collector")
     ap.add_argument("--root", default=DEFAULT_ROOT, help="transcripts folder (default ~/.claude/projects)")
     ap.add_argument("--out", default=DEFAULT_OUT, help="store folder (default data/ next to collect.py)")
+    ap.add_argument("--no-html", action="store_true", help="don't write dashboard.html (written next to the store folder)")
     args = ap.parse_args(argv)
 
     root, out = os.path.realpath(args.root), os.path.abspath(args.out)
@@ -669,7 +734,18 @@ def main(argv=None):
 
     covered = set().union(*(s["sessions"] for s in snapshots.values()))
     stats["no_snapshot"] = len({r["session"] for r in records.values()} - covered)
-    print_summary({**records, **side_records(records, snapshots)}, stats, pricing)
+    everything = {**records, **side_records(records, snapshots)}
+    now = datetime.now().astimezone()
+    print_summary(everything, stats, pricing, today=now.date())
+
+    if not args.no_html:
+        html_path = os.path.join(os.path.dirname(out), "dashboard.html")
+        try:
+            write_dashboard(html_path, dashboard_data(everything, stats, pricing, now))
+            print(f"Dashboard: {html_path}")
+        except (OSError, ValueError) as e:
+            print(f"WARNING: dashboard not written ({e})", file=sys.stderr)
+            status = 1
     return status
 
 
