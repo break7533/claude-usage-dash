@@ -518,6 +518,8 @@ def fmt_pct(part, whole):
 
 def local_day(ts):
     """ISO UTC timestamp -> date in the local timezone (None if unparseable)."""
+    if isinstance(ts, str) and ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"  # Python < 3.11 can't parse a trailing Z (macOS ships 3.9)
     try:
         return datetime.fromisoformat(ts).astimezone().date()
     except (TypeError, ValueError):

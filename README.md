@@ -4,6 +4,8 @@ Local token + cost tracker for Claude Code. Reads session transcripts in `~/.cla
 
 ## Run
 
+Python 3.9 or newer (macOS's built-in `python3` works), standard library only.
+
 ```bash
 python3 -I collect.py                        # update store, print summary, write dashboard.html
 python3 -I collect.py --no-html              # same, without the dashboard
