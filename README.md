@@ -31,6 +31,7 @@ Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers a
 - Side calls: Claude Code also bills helper calls it never logs as requests (can be a sizeable share of $). It saves its `/usage` totals as `cost-state` lines in each transcript; the gap between those totals and the logged requests is added as "side calls", booked on the days of that process's requests. Per process the result matches Claude Code's own $ within a cent. A session still running has no saved total yet, so it shows logged requests only until it saves one.
 - Store (`data/`): `usage.jsonl` (one line per request), `snapshots.jsonl` (Claude Code's saved `/usage` totals per process), `state.json` (size + mtime per transcript; unchanged files are skipped). Records stay when Claude Code prunes old transcripts. Deleting `state.json` makes the next run re-read every transcript (the store is kept and merged). A corrupt store or a store built from another `--root` stops the run without touching it.
 - Generated files (`data/`, `dashboard.html`) are gitignored: they contain local project names, session ids and costs.
+- Relies on Claude Code's local transcript format (`~/.claude/projects/**/*.jsonl`, including the `cost-state` lines). That format is undocumented and can change with any Claude Code release; if numbers look off after an update, that is the first suspect.
 
 ## Phases
 
@@ -41,3 +42,7 @@ Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers a
 - [x] 5. Dashboard v2 — charts, light/dark
 - [x] 6. Skill — `~/.claude/skills/claude-usage/SKILL.md`
 - [x] 7. Settings — sandbox write allow + Bash allow rule + auto-update hook
+
+## License
+
+MIT, see [LICENSE](LICENSE). Independent project, not affiliated with or endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.
