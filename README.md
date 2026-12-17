@@ -13,9 +13,9 @@ python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its ow
 open dashboard.html                          # works offline
 ```
 
-Inside Claude Code, `/claude-usage` (a personal skill in `~/.claude/skills/claude-usage/`, not in this repo) runs the collector, summarises the numbers and points to the dashboard.
+Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers and points to the dashboard. It is a personal skill: `skill/claude-usage/SKILL.md` is a template with a placeholder path that you copy to `~/.claude/skills/claude-usage/`.
 
-Personal setup in `~/.claude/settings.json` (not in this repo):
+**[SETUP.md](SETUP.md)** walks through installing it, plus optional `~/.claude/settings.json` entries:
 
 - An allow rule for the exact collector command and sandbox write access to `data/` and `dashboard.html`, so `/claude-usage` works from any project without prompts.
 - A `SessionEnd` hook that runs the collector whenever a Claude Code session ends (`/exit`, `/clear` or `/new`, `/resume`, logout), so the dashboard stays current on its own. Each run appends one line (time, end reason, ok/FAILED) to `data/collect.log`. Remove the hook via `/hooks` to stop it.
