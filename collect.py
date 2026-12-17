@@ -330,17 +330,25 @@ def load_store(out, root):
             merge_snapshot(snapshots, s)
     state = {}
     if os.path.exists(state_path) and os.path.exists(snap_path):  # state is only valid with its data
-        try:
-            with open(state_path, encoding="utf-8") as fh:
-                saved = json.load(fh)
-        except ValueError:
-            raise StoreError(f"{state_path}: not valid JSON. Delete it to re-read all transcripts.")
-        if saved.get("version") != STORE_VERSION:
-            raise StoreError(f"{state_path}: store version {saved.get('version')}, expected {STORE_VERSION}.")
-        if saved.get("root") != root:
-            raise StoreError(f"{out} was built from {saved.get('root')}, not {root}. Use --out for another root.")
-        state = saved.get("files") or {}
+        state = _read_state(state_path, out, root, "transcripts", "Use --out for another root.")
     return records, snapshots, state
+
+
+def _read_state(path, out, root, what, fix):
+    """The per-file signatures saved in a state file; StoreError when the file is unusable."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            saved = json.load(fh)
+    except ValueError:
+        raise StoreError(f"{path}: not valid JSON. Delete it to re-read all {what}.")
+    files = (saved.get("files") or {}) if isinstance(saved, dict) else None
+    if not isinstance(files, dict):
+        raise StoreError(f"{path}: not a store state file. Delete it to re-read all {what}.")
+    if saved.get("version") != STORE_VERSION:
+        raise StoreError(f"{path}: store version {saved.get('version')}, expected {STORE_VERSION}.")
+    if saved.get("root") != root:
+        raise StoreError(f"{out} was built from {saved.get('root')}, not {root}. {fix}")
+    return files
 
 
 def _write_atomic(path, text):
@@ -551,7 +559,8 @@ def scan_copilot(root, records, state):
                 rec["cwd"] = cwd
                 rec["project_dir"] = cwd or "(unknown)"
                 old = records.get(rec["key"])
-                if old is None or _better_copilot(rec, old):
+                # Same folder re-read (e.g. workspace.yaml changed): the new copy has the current cwd.
+                if old is None or old["dir"] == rec["dir"] or _better_copilot(rec, old):
                     records[rec["key"]] = rec
         state[rel] = sig
     for rel in set(state) - seen:
@@ -575,16 +584,7 @@ def load_copilot_store(out, root):
         r["project"] = copilot_project(r["cwd"])
     state = {}
     if os.path.exists(state_path):
-        try:
-            with open(state_path, encoding="utf-8") as fh:
-                saved = json.load(fh)
-        except ValueError:
-            raise StoreError(f"{state_path}: not valid JSON. Delete it to re-read all Copilot sessions.")
-        if saved.get("version") != STORE_VERSION:
-            raise StoreError(f"{state_path}: store version {saved.get('version')}, expected {STORE_VERSION}.")
-        if saved.get("root") != root:
-            raise StoreError(f"{out} was built from {saved.get('root')}, not {root}. Use --copilot-root / --out to match.")
-        state = saved.get("files") or {}
+        state = _read_state(state_path, out, root, "Copilot sessions", "Use --copilot-root / --out to match.")
     return records, state
 
 

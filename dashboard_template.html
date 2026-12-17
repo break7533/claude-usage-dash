@@ -731,15 +731,22 @@ function render(D, range, slots) {
   drawDaily(D, v, slots);
 
   // Token types: slots 1-4 in fixed order (input, output, cache write, cache read).
-  const partsCost = t.parts.reduce((s, x) => s + x, 0);
+  // Copilot cost GitHub metered without a per-type split goes to "Unallocated" (slot 8), so the total matches.
+  const typed = t.parts.reduce((s, x) => s + x, 0);
+  const unallocated = t.cost - typed >= 0.005 ? t.cost - typed : 0;
+  const partsCost = typed + unallocated;
+  const costSegs = TYPES.map((name, i) => ({ name, slot: i + 1, value: t.parts[i], text: fmtUsd(t.parts[i]) }));
+  const typeRows = TYPES.map((name, i) => [swatch(i + 1, name), fmtTokens(t.byType[i]), fmtPct(t.byType[i], t.tokens),
+    fmtUsd(t.parts[i]), fmtPct(t.parts[i], partsCost)]);
+  if (unallocated) {
+    costSegs.push({ name: "Unallocated", slot: 8, value: unallocated, text: fmtUsd(unallocated) });
+    typeRows.push([swatch(8, "Unallocated"), "–", "–", fmtUsd(unallocated), fmtPct(unallocated, partsCost)]);
+  }
   segBar(document.getElementById("b-tokens"), "Tokens",
     TYPES.map((name, i) => ({ name, slot: i + 1, value: t.byType[i], text: fmtTokens(t.byType[i]) })));
-  segBar(document.getElementById("b-cost"), "Cost",
-    TYPES.map((name, i) => ({ name, slot: i + 1, value: t.parts[i], text: fmtUsd(t.parts[i]) })));
+  segBar(document.getElementById("b-cost"), "Cost", costSegs);
   table(document.getElementById("t-types"),
-    ["Type", "Tokens", "Share", "Cost", "Share"],
-    TYPES.map((name, i) => [swatch(i + 1, name), fmtTokens(t.byType[i]), fmtPct(t.byType[i], t.tokens),
-      fmtUsd(t.parts[i]), fmtPct(t.parts[i], partsCost)]),
+    ["Type", "Tokens", "Share", "Cost", "Share"], typeRows,
     ["Total", fmtTokens(t.tokens), t.tokens ? "100.0%" : "-", fmtUsd(partsCost), partsCost ? "100.0%" : "-"]);
 
   // Kinds: slots 1-4 in fixed order (main, subagent, workflow, side calls).
