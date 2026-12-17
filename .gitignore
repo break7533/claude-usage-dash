@@ -1,6 +1,8 @@
 # Generated, contains local project names / session ids / costs
 data/
 dashboard.html
+# Atomic-write temp files (dashboard.html.tmp is left behind if a run is killed mid-write)
+*.tmp
 
 __pycache__/
 *.pyc
