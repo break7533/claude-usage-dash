@@ -1,6 +1,6 @@
-# Claude usage dashboard
+# AI usage dashboard (Claude Code + GitHub Copilot)
 
-Local token + cost tracker for Claude Code. Reads session transcripts in `~/.claude/projects` (read-only), dedupes per API request, prices with `pricing.json`, renders `dashboard.html`. Nothing leaves the machine.
+Local token + cost tracker for Claude Code and GitHub Copilot CLI. Reads Claude session transcripts in `~/.claude/projects` and Copilot session logs in `~/.copilot/session-state` (both read-only), dedupes per API request, renders `dashboard.html` with a switch between All / Claude Code / GitHub Copilot. Nothing leaves the machine.
 
 ## Run
 
@@ -9,7 +9,9 @@ Python 3.9 or newer (macOS's built-in `python3` works), standard library only.
 ```bash
 python3 -I collect.py                        # update store, print summary, write dashboard.html
 python3 -I collect.py --no-html              # same, without the dashboard
-python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its own store (testing)
+python3 -I collect.py --no-copilot           # Claude Code only
+python3 -I collect.py --copilot-root DIR     # other Copilot sessions folder
+python3 -I collect.py --root DIR --out DIR   # other transcripts folder + its own store (testing; skips Copilot unless --copilot-root is also given)
 open dashboard.html                          # works offline
 ```
 
@@ -20,7 +22,15 @@ Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers a
 - An allow rule for the exact collector command and sandbox write access to `data/` and `dashboard.html`, so `/claude-usage` works from any project without prompts.
 - A `SessionEnd` hook that runs the collector whenever a Claude Code session ends (`/exit`, `/clear` or `/new`, `/resume`, logout), so the dashboard stays current on its own. Each run appends one line (time, end reason, ok/FAILED) to `data/collect.log`. Remove the hook via `/hooks` to stop it.
 
-`dashboard.html` is written next to the store folder (repo root by default). It is self-contained: inline CSS/JS, data embedded as JSON, no network. Tiles for today / 7 days / month-to-date / all-time, then a 7/30/90/all range filter that scopes everything below it: cost and per-day average, daily cost by model (stacked columns, hover or arrow keys for a day's breakdown, table view), tokens vs cost by token type, main session vs subagent / workflow / side calls, and tables by project, top sessions and model. Light and dark follow the system theme. The page's markup and script live in `dashboard_template.html`.
+`dashboard.html` is written next to the store folder (repo root by default). It is self-contained: inline CSS/JS, data embedded as JSON, no network. A tab bar at the top switches between **All**, **Claude Code** and **GitHub Copilot** (it appears when both have data, and is remembered in the URL hash, e.g. `#source=copilot&range=30`); the combined view adds a cost-by-tool card. Tiles for today / 7 days / month-to-date / all-time, then a 7/30/90/all range filter that scopes everything below it: cost and per-day average, daily cost by model (stacked columns, hover or arrow keys for a day's breakdown, table view), tokens vs cost by token type, main session vs subagent / workflow / side calls, and tables by project, top sessions and model. Light and dark follow the system theme. The page's markup and script live in `dashboard_template.html`.
+
+## GitHub Copilot
+
+- Source: `~/.copilot/session-state/<session>/events.jsonl` (Copilot CLI). Each `session.usage_record` line is one model call with tokens by type and the cost GitHub metered for it (`totalNanoAiu`; 1 AI credit = $0.01 = 1e9 nano-AIU, which matches the per-token rates in the same record). `pricing.json` and its `multiplier` are not used for Copilot.
+- Cost is the metered list-price equivalent, **not your Copilot invoice** (seat / premium-request billing can differ). Copilot in VS Code / JetBrains chat does not log tokens locally and is not included.
+- Forked and resumed sessions replay earlier calls into new folders; they are deduped by `sourceSessionId` + `sequence` (without this, cost is overcounted by about a third).
+- Projects come from each session's `workspace.yaml` `cwd`. Calls made by sub-agents show as "subagent"; there is no workflow or side-call split.
+- Store: `data/copilot_usage.jsonl` and `data/copilot_state.json` (same incremental rules as the Claude store). A broken Copilot store is reported and skipped; the Claude run still completes.
 
 ## Notes
 
