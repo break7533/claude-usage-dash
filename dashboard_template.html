@@ -802,14 +802,15 @@ function describe(D0, D, src) {
   const present = src === "all" ? sourcesPresent(D0) : [src];
   const has = (key) => present.includes(SOURCE_KEYS.indexOf(key));
   const names = present.map((i) => D0.sources[i]);
-  const heading = src === "all" && present.length > 1 ? "AI usage" : (names[0] || "AI usage") + " usage";
+  const heading = names.length === 1 ? names[0] + " usage" : "AI usage";  // none (empty store) or several
   document.getElementById("title").textContent = heading;
   document.title = heading;
 
   const how = [];
   if (has("claude")) how.push(present.length > 1 ? "Claude Code (estimated from transcripts)" : "Estimated from Claude Code transcripts");
   if (has("copilot")) how.push(present.length > 1 ? "GitHub Copilot CLI (metered AI credits)" : "From GitHub Copilot CLI session logs (metered AI credits)");
-  document.getElementById("subtitle").textContent = how.join(" + ") + " · updated " + D0.generated + " (" + D0.tz + ")";
+  document.getElementById("subtitle").textContent =
+    (how.length ? how.join(" + ") + " · " : "") + "updated " + D0.generated + " (" + D0.tz + ")";
 
   const unpriced = grouped(D.rows, C.model, D0.models).filter((x) => x.unpriced > 0).map((x) => x.name);
   document.getElementById("warnings").replaceChildren(...(unpriced.length ? [el("p", { class: "warn", role: "status" },

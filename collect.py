@@ -442,7 +442,11 @@ def side_records(records, snapshots):
 
 def parse_copilot_record(line, session_dir):
     """Return a usage record for one events.jsonl line, or None if it is not a usage record."""
-    if '"session.usage_record"' not in line[:80]:
+    """Return a usage record for one events.jsonl line, or None if it is not a usage record.
+
+    Malformed numbers (NaN / Infinity, which json.loads accepts) raise ValueError / OverflowError.
+    """
+    if '"session.usage_record"' not in line:  # anywhere: JSON key order is not guaranteed
         return None
     try:
         d = json.loads(line)
@@ -456,38 +460,59 @@ def parse_copilot_record(line, session_dir):
         return None
     acc = u.get("accounting") if isinstance(u.get("accounting"), dict) else {}
     # Forked / resumed sessions replay earlier calls: sourceSessionId + sequence names a call once.
-    session = acc.get("sourceSessionId") or session_dir
-    ident = acc.get("sequence") if isinstance(acc.get("sequence"), int) else d.get("id")
-    if ident is None:
+    session = _str(acc.get("sourceSessionId")) or session_dir
+    seq = acc.get("sequence")
+    has_seq = isinstance(seq, int) and not isinstance(seq, bool)
+    ident = seq if has_seq else _str(d.get("id"))
+    if ident == "":
         return None
 
     tokens = dict.fromkeys(TOKEN_FIELDS, 0)
-    nano_parts = {}
+    nano_parts, unmapped = {}, {}
     cu = u.get("copilotUsage") if isinstance(u.get("copilotUsage"), dict) else {}
     details = [t for t in (cu.get("tokenDetails") or []) if isinstance(t, dict)]
     for t in details:
-        field = COPILOT_TOKEN_TYPES.get(t.get("tokenType"))
-        count, batch, per_batch = t.get("tokenCount"), t.get("batchSize"), t.get("costPerBatch")
-        if field is None or not _num(count):
+        count = _count(t.get("tokenCount"))
+        if not count:
             continue
-        tokens[field] += _int(count)
+        field = COPILOT_TOKEN_TYPES.get(t.get("tokenType"))
+        if field is None:  # not in the token counts; its cost stays in totalNanoAiu
+            name = _str(t.get("tokenType")) or "(none)"
+            unmapped[name] = unmapped.get(name, 0) + count
+            continue
+        tokens[field] += count
+        batch, per_batch = t.get("batchSize"), t.get("costPerBatch")
         if _num(batch) and batch > 0 and _num(per_batch):
             nano_parts[field] = nano_parts.get(field, 0) + round(count * per_batch / batch)
     if not details:  # no price breakdown: inputTokens includes the cache tokens
-        cache_r, cache_w = _int(u.get("cacheReadTokens")), _int(u.get("cacheWriteTokens"))
-        tokens.update(input=max(0, _int(u.get("inputTokens")) - cache_r - cache_w), output=_int(u.get("outputTokens")),
-                      cache_read=cache_r, cache_write_5m=cache_w)
+        cache_r, cache_w = _count(u.get("cacheReadTokens")), _count(u.get("cacheWriteTokens"))
+        tokens.update(input=max(0, _count(u.get("inputTokens")) - cache_r - cache_w),
+                      output=_count(u.get("outputTokens")), cache_read=cache_r, cache_write_5m=cache_w)
     nano = cu.get("totalNanoAiu")
 
-    return {
+    rec = {
         "key": f"copilot|{session}|{ident}", "source": "copilot",
-        "ts": d.get("timestamp") or "", "session": session, "cwd": "",
+        "ts": _str(d.get("timestamp")), "session": session, "cwd": "",
         "sidechain": u.get("interactionType") == "conversation-subagent",
-        "model": u.get("model") or "unknown", "speed": "standard", "web_search": 0, **tokens,
+        "model": _str(u.get("model")) or "unknown", "speed": "standard", "web_search": 0, **tokens,
         "nano_aiu": round(nano) if _num(nano) else None, "nano_parts": nano_parts,
         "kind": "subagent" if (u.get("interactionType") == "conversation-subagent" or u.get("parentToolCallId")) else "main",
         "dir": session_dir,
     }
+    if unmapped:
+        rec["unmapped"] = unmapped
+    if not has_seq:  # keyed by event id: a replayed copy in a fork gets a new one
+        rec["no_sequence"] = True
+    return rec
+
+
+def _str(value):
+    return value if isinstance(value, str) else ""
+
+
+def _count(value):
+    """A token count: positive int or float (whole part), else 0."""
+    return int(value) if _num(value) and value > 0 else 0
 
 
 def _better_copilot(new, old):
@@ -550,18 +575,26 @@ def scan_copilot(root, records, state):
             continue
         stats["read"] += 1
         cwd = read_workspace_cwd(workspace)
-        with fh:
-            for line in fh:
-                rec = parse_copilot_record(line, name)
-                if rec is None:
-                    continue
-                stats["entries"] += 1
-                rec["cwd"] = cwd
-                rec["project_dir"] = cwd or "(unknown)"
-                old = records.get(rec["key"])
-                # Same folder re-read (e.g. workspace.yaml changed): the new copy has the current cwd.
-                if old is None or old["dir"] == rec["dir"] or _better_copilot(rec, old):
-                    records[rec["key"]] = rec
+        try:
+            with fh:
+                for line in fh:
+                    try:
+                        rec = parse_copilot_record(line, name)
+                    except (ValueError, TypeError, OverflowError):
+                        stats["malformed"] += 1
+                        continue
+                    if rec is None:
+                        continue
+                    stats["entries"] += 1
+                    rec["cwd"] = cwd
+                    rec["project_dir"] = cwd or "(unknown)"
+                    old = records.get(rec["key"])
+                    # Same folder re-read (e.g. workspace.yaml changed): the new copy has the current cwd.
+                    if old is None or old["dir"] == rec["dir"] or _better_copilot(rec, old):
+                        records[rec["key"]] = rec
+        except OSError:  # read error mid-file: keep what was read, try the whole file again next run
+            stats["unreadable"] += 1
+            continue
         state[rel] = sig
     for rel in set(state) - seen:
         del state[rel]
@@ -796,23 +829,7 @@ def print_summary(records, stats, pricing, today=None):
     print_table("Cost by period",
                 ["period", "requests", "cost", "tokens", "input", "output", "cache write", "cache read"], out)
 
-    # Top projects this month
-    month_total = tally(month)
-    by_project = defaultdict(list)
-    for r, c in month:
-        by_project[r["project"]].append((r, c))
-    ranked = sorted(((p, tally(sel)) for p, sel in by_project.items()),
-                    key=lambda pt: (-pt[1]["cost"], -pt[1]["tokens"], pt[0]))
-    out = [[p, f"{t['requests']:,}", fmt_tokens(t["tokens"]), fmt_usd(t["cost"]),
-            fmt_pct(t["cost"], month_total["cost"])] for p, t in ranked[:5]]
-    if len(ranked) > 5:
-        rest = Counter()
-        for _, t in ranked[5:]:
-            rest.update(t)
-        out.append([f"({len(ranked) - 5} more)", f"{rest['requests']:,}", fmt_tokens(rest["tokens"]),
-                    fmt_usd(rest["cost"]), fmt_pct(rest["cost"], month_total["cost"])])
-    print_table(f"Top 5 projects, month-to-date ({len(ranked)} active)",
-                ["project", "requests", "tokens", "cost", "share"], out or [["(no usage this month)", "", "", "", ""]])
+    print_top_projects("Top 5 projects", month)
 
     # Main session vs subagent / workflow
     def by_kind(sel):
@@ -854,6 +871,26 @@ def print_summary(records, stats, pricing, today=None):
         print("Their tokens are counted; their cost is left out of every $ figure. Add them to pricing.json.")
 
 
+def print_top_projects(title, month):
+    """Top 5 projects of month's (record, cost) rows, plus one '(N more)' row so shares add up."""
+    month_total = tally(month)
+    by_project = defaultdict(list)
+    for r, c in month:
+        by_project[r["project"]].append((r, c))
+    ranked = sorted(((p, tally(sel)) for p, sel in by_project.items()),
+                    key=lambda pt: (-pt[1]["cost"], -pt[1]["tokens"], pt[0]))
+    out = [[p, f"{t['requests']:,}", fmt_tokens(t["tokens"]), fmt_usd(t["cost"]),
+            fmt_pct(t["cost"], month_total["cost"])] for p, t in ranked[:5]]
+    if len(ranked) > 5:
+        rest = Counter()
+        for _, t in ranked[5:]:
+            rest.update(t)
+        out.append([f"({len(ranked) - 5} more)", f"{rest['requests']:,}", fmt_tokens(rest["tokens"]),
+                    fmt_usd(rest["cost"]), fmt_pct(rest["cost"], month_total["cost"])])
+    print_table(f"{title}, month-to-date ({len(ranked)} active)",
+                ["project", "requests", "tokens", "cost", "share"], out or [["(no usage this month)", "", "", "", ""]])
+
+
 def print_copilot_summary(records, stats, pricing, today=None):
     """Terminal summary for GitHub Copilot: periods, top projects, per model."""
     today = today or datetime.now().astimezone().date()
@@ -872,8 +909,12 @@ def print_copilot_summary(records, stats, pricing, today=None):
     print("=" * 100)
     print(f"GitHub Copilot CLI: {stats['files']:,} session logs ({stats['read']:,} read, {stats['unchanged']:,} unchanged{gone})."
           f"  Store: {stats['unique']:,} requests (+{stats['new']:,} new)  ({span})")
+    if stats["missing"]:
+        print("Copilot sessions folder not found: showing the stored history only.")
     if stats["unreadable"]:
         print(f"Unreadable Copilot logs skipped: {stats['unreadable']}")
+    if stats["malformed"]:
+        print(f"Malformed Copilot usage lines skipped: {stats['malformed']}")
     print("Cost = what GitHub metered per call (AI credits, 1 credit = $0.01), not your Copilot invoice or seat price.")
     print()
 
@@ -888,30 +929,34 @@ def print_copilot_summary(records, stats, pricing, today=None):
     print_table("Copilot cost by period",
                 ["period", "requests", "cost", "tokens", "input", "output", "cache write", "cache read"], out)
 
-    month_total = tally(month)
-    by_project = defaultdict(list)
-    for r, c in month:
-        by_project[r["project"]].append((r, c))
-    ranked = sorted(((p, tally(sel)) for p, sel in by_project.items()),
-                    key=lambda pt: (-pt[1]["cost"], -pt[1]["tokens"], pt[0]))
-    out = [[p, f"{t['requests']:,}", fmt_tokens(t["tokens"]), fmt_usd(t["cost"]),
-            fmt_pct(t["cost"], month_total["cost"])] for p, t in ranked[:5]]
-    print_table(f"Copilot top 5 projects, month-to-date ({len(ranked)} active)",
-                ["project", "requests", "tokens", "cost", "share"], out or [["(no usage this month)", "", "", "", ""]])
+    print_top_projects("Copilot top 5 projects", month)
 
     by_model = defaultdict(list)
     for r, c in everything:
         by_model[r["model"]].append((r, c))
     model_tallies = sorted(((m, tally(sel)) for m, sel in by_model.items()), key=lambda mt: (-mt[1]["cost"], mt[0]))
-    out = [[m, f"{t['requests']:,}", fmt_tokens(t["input"]), fmt_tokens(t["output"]),
-            fmt_tokens(t["cache_write_5m"]), fmt_tokens(t["cache_read"]), fmt_usd(t["cost"])] for m, t in model_tallies]
-    total = tally(everything)
-    out += [None, ["total", f"{total['requests']:,}", fmt_tokens(total["input"]), fmt_tokens(total["output"]),
-                   fmt_tokens(total["cache_write_5m"]), fmt_tokens(total["cache_read"]), fmt_usd(total["cost"])]]
+
+    def model_row(name, t):
+        cost = "unpriced" if t["unpriced"] == t["records"] else fmt_usd(t["cost"])  # same rule as the dashboard
+        return [name, f"{t['requests']:,}", fmt_tokens(t["input"]), fmt_tokens(t["output"]),
+                fmt_tokens(t["cache_write_5m"]), fmt_tokens(t["cache_read"]), cost]
+
+    out = [model_row(m, t) for m, t in model_tallies] + [None, model_row("total", tally(everything))]
     print_table("Copilot by model, all-time", ["model", "requests", "input", "output", "cache_write", "cache_read", "cost"], out)
     unpriced = sum(1 for _, c in everything if c is None)
     if unpriced:
         print(f"WARNING: {unpriced:,} Copilot request(s) have no metered cost; their tokens are counted, their cost is not.")
+    unmapped = Counter()
+    for r in records.values():
+        unmapped.update(r.get("unmapped") or {})
+    if unmapped:
+        names = ", ".join(f"{k} ({fmt_tokens(v)} tokens)" for k, v in sorted(unmapped.items()))
+        print(f"WARNING: unknown Copilot token types: {names}. They are not in the token counts; their cost is in"
+              " every $ figure (\"Unallocated\" in the dashboard's token-type card).")
+    no_seq = sum(1 for r in records.values() if r.get("no_sequence"))
+    if no_seq:
+        print(f"WARNING: {no_seq:,} Copilot call(s) have no accounting.sequence; calls replayed into forked or"
+              " resumed sessions may be counted twice.")
 
 
 # ---------------------------------------------------------------- dashboard
@@ -992,16 +1037,17 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     root, out = os.path.realpath(args.root), os.path.abspath(args.out)
+    default_root = root == os.path.realpath(DEFAULT_ROOT)
     # A custom --root means a test run: don't mix in the real Copilot logs unless asked to.
-    copilot_arg = args.copilot_root or (COPILOT_ROOT if args.root == DEFAULT_ROOT else None)
+    copilot_arg = args.copilot_root or (COPILOT_ROOT if default_root else None)
     copilot_root = None if args.no_copilot or copilot_arg is None else os.path.realpath(copilot_arg)
-    if args.copilot_root and copilot_root and not os.path.isdir(copilot_root):
+    copilot_found = copilot_root is not None and os.path.isdir(copilot_root)
+    if args.copilot_root and copilot_root and not copilot_found:
         print(f"Copilot folder not found: {copilot_root}", file=sys.stderr)
         return 1
-    if copilot_root and not os.path.isdir(copilot_root):
-        copilot_root = None  # no Copilot CLI on this machine
     claude_found = os.path.isdir(root)
-    if not claude_found and copilot_root is None:
+    # Only the default folder may be missing (a machine with just Copilot CLI); a given --root must exist.
+    if not claude_found and not (default_root and copilot_found):
         print(f"Transcripts folder not found: {root}", file=sys.stderr)
         return 1
     try:
@@ -1030,18 +1076,22 @@ def main(argv=None):
     if copilot_root:
         try:
             copilot, c_state = load_copilot_store(out, copilot_root)
-            c_before = len(copilot)
-            copilot_stats = scan_copilot(copilot_root, copilot, c_state)
-            copilot_stats["new"] = len(copilot) - c_before
-            try:
-                save_copilot_store(out, copilot_root, copilot, c_state)
-            except OSError as e:
-                print(f"WARNING: Copilot store not saved ({e}); numbers below are still complete for this run.",
-                      file=sys.stderr)
-                status = 1
         except (OSError, StoreError) as e:
             print(f"WARNING: GitHub Copilot skipped, cannot load its store: {e}", file=sys.stderr)
-            copilot, copilot_stats, status = {}, Counter(), 1
+            status = 1
+        else:
+            if copilot_found:
+                c_before = len(copilot)
+                copilot_stats = scan_copilot(copilot_root, copilot, c_state)
+                copilot_stats["new"] = len(copilot) - c_before
+                try:
+                    save_copilot_store(out, copilot_root, copilot, c_state)
+                except OSError as e:
+                    print(f"WARNING: Copilot store not saved ({e}); numbers below are still complete for this run.",
+                          file=sys.stderr)
+                    status = 1
+            else:  # Copilot CLI gone: show the stored history, like the Claude store
+                copilot_stats = Counter(missing=1, unique=len(copilot))
 
     covered = set().union(*(s["sessions"] for s in snapshots.values()))
     stats["no_snapshot"] = len({r["session"] for r in records.values()} - covered)
