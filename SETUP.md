@@ -14,6 +14,7 @@ Every snippet here uses the placeholder **`/path/to/claude-usage`**. Replace it 
 ## Requirements
 
 - Claude Code, with its transcripts in `~/.claude/projects` (the default).
+- Optional: GitHub Copilot CLI, with its session logs in `~/.copilot/session-state` (the default). They are read automatically when that folder exists; `--no-copilot` leaves them out. Nothing to configure.
 - Python 3.9 or newer, standard library only. macOS's built-in `/usr/bin/python3` works.
 - Tested on macOS. Linux should work (use `xdg-open` instead of `open`); Windows is untested.
 - Optional: `jq`, only for the end reason in the hook's log line (without it the line says `unknown`).
@@ -28,7 +29,9 @@ python3 -I collect.py    # creates data/ and dashboard.html, prints a summary
 open dashboard.html
 ```
 
-Costs are list prices from `pricing.json`. If your rate differs, set `multiplier` there (for example `1.1` for +10%); history is re-priced on the next run. If the summary prints `WARNING: unpriced models`, add those models to `pricing.json`.
+Claude Code costs are list prices from `pricing.json`. If your rate differs, set `multiplier` there (for example `1.1` for +10%); history is re-priced on the next run. If the summary prints `WARNING: unpriced models`, add those models to `pricing.json`.
+
+GitHub Copilot costs are what GitHub metered per call (AI credits, recorded in its own logs), so `pricing.json` doesn't affect them. When Copilot CLI logs are found, the summary has a second part after a `====` line and the dashboard gets an All / Claude Code / GitHub Copilot switch.
 
 ## 2. Install the skill
 
@@ -106,7 +109,8 @@ A `SessionEnd` hook runs the collector after `/exit`, `/clear`, `/new`, `/resume
 - Run step 1 first: the log goes into `data/`, which the first run creates.
 - `timeout: 5` matters. SessionEnd hooks share a short time budget by default (about 1.5 s); a per-hook `timeout` raises it. A normal run takes well under a second.
 - To see or remove the hook later, use `/hooks` in Claude Code.
+- The hook also refreshes Copilot usage, but only Claude Code sessions trigger it: after Copilot-only work, run `/claude-usage` (or the collector) to see it.
 
 ## Privacy
 
-The collector reads `~/.claude/projects` read-only and makes no network calls; the dashboard works offline. `data/`, `dashboard.html` and `data/collect.log` contain your project names, session ids and costs, and are gitignored. Don't commit or share them.
+The collector reads `~/.claude/projects` and `~/.copilot/session-state` read-only and makes no network calls; the dashboard works offline. `data/`, `dashboard.html` and `data/collect.log` contain your project names, session ids and costs, and are gitignored. Don't commit or share them.
