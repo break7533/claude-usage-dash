@@ -30,7 +30,9 @@ Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers a
 - Cost is the metered list-price equivalent, **not your Copilot invoice** (seat / premium-request billing can differ). Copilot in VS Code / JetBrains chat does not log tokens locally and is not included.
 - Forked and resumed sessions replay earlier calls into new folders; they are deduped by `sourceSessionId` + `sequence` (without this, cost is overcounted by about a third).
 - Projects come from each session's `workspace.yaml` `cwd`. Calls made by sub-agents show as "subagent"; there is no workflow or side-call split.
-- Store: `data/copilot_usage.jsonl` and `data/copilot_state.json` (same incremental rules as the Claude store). A broken Copilot store is reported and skipped; the Claude run still completes.
+- Store: `data/copilot_usage.jsonl` and `data/copilot_state.json` (same incremental rules as the Claude store). A broken Copilot store is reported and skipped; the Claude run still completes. If `~/.copilot/session-state` is gone, the stored history is still shown.
+- Refreshed whenever the collector runs (`/claude-usage` or the Claude Code `SessionEnd` hook); ending a Copilot CLI session does not trigger it.
+- Relies on Copilot CLI's local log format, which is undocumented too. Unknown token types and calls without `accounting.sequence` are reported with a `WARNING`; after a Copilot CLI update, those are the first thing to check.
 
 ## Notes
 

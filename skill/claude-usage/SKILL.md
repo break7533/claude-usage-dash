@@ -1,6 +1,6 @@
 ---
 name: claude-usage
-description: Refresh and summarise local Claude Code token usage and estimated cost. Runs the local collector, reports today / last 7 days / month-to-date / all-time, and points to dashboard.html.
+description: Refresh and summarise local Claude Code and GitHub Copilot CLI token usage and cost. Runs the local collector, reports today / last 7 days / month-to-date / all-time for each tool, and points to dashboard.html.
 disable-model-invocation: true
 ---
 
