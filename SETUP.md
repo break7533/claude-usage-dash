@@ -10,14 +10,26 @@ Every snippet here uses the placeholder **`/path/to/claude-usage`**. Replace it 
 | Bash allow rule (step 3a) | `~/.claude/settings.json` | 1 |
 | Sandbox write access (step 3b) | `~/.claude/settings.json` | 3 |
 | Auto-update hook (step 3c) | `~/.claude/settings.json` | 1 (`D=…` at the start) |
+| Copilot CLI hook (step 4) | `~/.copilot/hooks/usage-dashboard.json` | 1 (`env.D`) |
 
 ## Requirements
 
-- Claude Code, with its transcripts in `~/.claude/projects` (the default).
-- Optional: GitHub Copilot CLI, with its session logs in `~/.copilot/session-state` (the default). They are read automatically when that folder exists; `--no-copilot` leaves them out. Nothing to configure.
+- Claude Code with transcripts in `~/.claude/projects`, GitHub Copilot CLI with session logs in `~/.copilot/session-state`, or both. The collector reads both by default; `--no-copilot` leaves Copilot out.
 - Python 3.9 or newer, standard library only. macOS's built-in `/usr/bin/python3` works.
 - Tested on macOS. Linux should work (use `xdg-open` instead of `open`); Windows is untested.
 - Optional: `jq`, only for the end reason in the hook's log line (without it the line says `unknown`).
+
+## Agent hook installation
+
+**Only install hooks when the user asks.** These are user-level commands that run across projects, not just in this repository. Install only the requested tool(s). Both refresh the same dashboard. Skip the skill and permission changes in steps 2, 3a and 3b unless separately requested.
+
+1. Confirm the user trusts this clone. From its root, get the absolute path with `pwd -P` and run `python3 -I collect.py` once (step 1). Resolve errors before installing. Keep usage output private.
+2. Check the requested tool's existing hooks for this collector. Leave an equivalent hook alone; update a stale path rather than adding a duplicate. Back up existing files privately outside the repo before editing. Stop and report malformed JSON or conflicting entries instead of overwriting them.
+3. Use the exact JSON examples below, replacing `/path/to/claude-usage` with the resolved path. For Claude, shell-quote the path in the `D=` assignment, then JSON-encode the command. For Copilot, use the literal path as the `env.D` JSON string, without shell quoting.
+   - **Claude Code:** merge the entry from [step 3c](#3c-refresh-the-dashboard-when-a-session-ends) into `hooks.SessionEnd` in `~/.claude/settings.json`. Preserve all other settings and hooks.
+   - **Copilot CLI:** create the user hooks directory if missing and use [step 4](#4-optional-copilot-cli-auto-update). Check all `*.json` files there for duplicates. If the target file is shared, append only the `hooks.sessionEnd` entry, preserving the other entries.
+4. Parse the saved JSON and verify each requested hook points to this clone exactly once. Test only the new command from outside the clone with `{"reason":"user_exit"}` on stdin and the configured environment. Check for a **new** `SessionEnd user_exit ok` (`unknown` without `jq`) or `Copilot sessionEnd exit=0` line in `data/collect.log` and a refreshed `dashboard.html`. Claude's command can log a failure even when the shell exits successfully.
+5. Tell the user which hooks changed and whether a real session end was tested. If only the command was tested, have them restart the client, open and exit a session, then check the new log line and reload the dashboard. To undo, remove only the installed entries; delete a dedicated hook file only if nothing else uses it.
 
 ## 1. Clone and run once
 
@@ -109,7 +121,29 @@ A `SessionEnd` hook runs the collector after `/exit`, `/clear`, `/new`, `/resume
 - Run step 1 first: the log goes into `data/`, which the first run creates.
 - `timeout: 5` matters. SessionEnd hooks share a short time budget by default (about 1.5 s); a per-hook `timeout` raises it. A normal run takes well under a second.
 - To see or remove the hook later, use `/hooks` in Claude Code.
-- The hook also refreshes Copilot usage, but only Claude Code sessions trigger it: after Copilot-only work, run `/claude-usage` (or the collector) to see it.
+- The hook also refreshes Copilot usage, but only Claude Code sessions trigger it.
+
+## 4. Optional: Copilot CLI auto-update
+
+After running step 1, create `~/.copilot/hooks/usage-dashboard.json` (create the `hooks` directory if needed). This [user-level hook](https://docs.github.com/en/copilot/reference/hooks-reference) runs across projects, independently of the Claude skill. Use a trusted clone: the hook executes its collector automatically.
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "sessionEnd": [
+      {
+        "type": "command",
+        "env": { "D": "/path/to/claude-usage" },
+        "bash": "L=\"$D/data/collect.log\"; python3 -I \"$D/collect.py\" >/dev/null 2>>\"$L\"; rc=$?; echo \"$(date '+%F %T') Copilot sessionEnd exit=$rc\" >>\"$L\"; exit \"$rc\"",
+        "timeoutSec": 10
+      }
+    ]
+  }
+}
+```
+
+Restart Copilot CLI, then exit normally or use `/clear`. Check `data/collect.log` for `Copilot sessionEnd exit=0` and reload the dashboard. Clients that don't fire CLI hooks still need a manual refresh with `python3 -I collect.py`. To disable it, remove the dashboard entry (or its dedicated file) and restart the CLI.
 
 ## Privacy
 

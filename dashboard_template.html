@@ -19,7 +19,7 @@
   --border: rgba(11, 11, 11, 0.10);
   --accent: #2a78d6;
   --warning: #fab219;
-  /* categorical slots (dataviz reference palette, validated light + dark); 8 = "Other" */
+  /* categorical slots (dataviz reference palette, validated light + dark) */
   --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
   --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #898781;
   /* label ink inside a fill */
@@ -325,7 +325,6 @@ const C = {
   day: 0, project: 1, model: 2, kind: 3, session: 4, requests: 5, records: 6, unpriced: 7,
   tokens: 8, cost: 13, parts: 14, source: 18,
 };
-const NAMED_SLOTS = 7;  // categorical slots 1-7 follow the entity; the rest fold into "Other" (8)
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const TOP_SESSIONS = 10;
 
@@ -418,7 +417,7 @@ function rangeStart(D, range) {
 function modelSlots(D) {
   const ranked = grouped(D.rows, C.model, D.models).sort((a, b) => b.cost - a.cost || b.tokens - a.tokens || byName(a, b));
   const slots = new Map();
-  ranked.forEach((m, i) => slots.set(m.index, i < NAMED_SLOTS ? i + 1 : 8));
+  ranked.forEach((m, i) => slots.set(m.index, i + 1));
   return slots;
 }
 
@@ -464,7 +463,7 @@ function dailySeries(D, v, slots) {
     if (!at.has(r[C.day])) continue;  // undated rows only count in totals
     const slot = slots.get(r[C.model]);
     if (!bySlot.has(slot)) {
-      bySlot.set(slot, { slot, name: slot === 8 ? "Other" : D.models[r[C.model]], values: days.map(() => 0) });
+      bySlot.set(slot, { slot, name: D.models[r[C.model]], values: days.map(() => 0) });
     }
     bySlot.get(slot).values[at.get(r[C.day])] += r[C.cost];
   }
@@ -641,7 +640,7 @@ function drawDaily(D, v, slots) {
     hover.setAttribute("visibility", "visible");
     tipShow(dayLabel(ds.days[i]) + ", " + ds.days[i].slice(0, 4),
       [{ value: fmtUsd(ds.totals[i]), label: "total" },
-        ...ds.series.slice().reverse().map((s) => ({ value: fmtUsd(s.values[i]), label: s.name, slot: s.slot }))],
+        ...ds.series.filter((s) => s.values[i] > 0).reverse().map((s) => ({ value: fmtUsd(s.values[i]), label: s.name, slot: s.slot }))],
       anchor);
   };
   const hide = () => { hover.setAttribute("visibility", "hidden"); tipHide(); };
@@ -845,6 +844,10 @@ function describe(D0, D, src) {
 
 function init() {
   const D0 = JSON.parse(document.getElementById("usage-data").textContent);
+  // Extend the fixed palette by rotating the hue one golden angle per extra model.
+  const extraColors = D0.models.slice(8).map((_, i) =>
+    `.k${i + 9} { --c: hsl(${(180 + i * 137.508) % 360}, 65%, 45%); }`);
+  if (extraColors.length) document.head.append(el("style", {}, extraColors.join("\n")));
   const present = sourcesPresent(D0);
 
   let src = present.length > 1 ? "all" : (present.length ? present[0] : "all");

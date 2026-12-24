@@ -17,7 +17,9 @@ open dashboard.html                          # works offline
 
 Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers and points to the dashboard. It is a personal skill: `skill/claude-usage/SKILL.md` is a template with a placeholder path that you copy to `~/.claude/skills/claude-usage/`.
 
-**[SETUP.md](SETUP.md)** walks through installing it, plus optional `~/.claude/settings.json` entries:
+To delegate auto-update setup, ask an agent: “Follow the [hook installation checklist](SETUP.md#agent-hook-installation) to install and verify the Claude Code and Copilot CLI hooks for this clone.” You can name just one tool instead. Neither hook requires the skill.
+
+**[SETUP.md](SETUP.md)** walks through installing the skill, plus optional `~/.claude/settings.json` entries:
 
 - An allow rule for the exact collector command and sandbox write access to `data/` and `dashboard.html`, so `/claude-usage` works from any project without prompts.
 - A `SessionEnd` hook that runs the collector whenever a Claude Code session ends (`/exit`, `/clear` or `/new`, `/resume`, logout), so the dashboard stays current on its own. Each run appends one line (time, end reason, ok/FAILED) to `data/collect.log`. Remove the hook via `/hooks` to stop it.
@@ -31,7 +33,8 @@ Inside Claude Code, `/claude-usage` runs the collector, summarises the numbers a
 - Forked and resumed sessions replay earlier calls into new folders; they are deduped by `sourceSessionId` + `sequence` (without this, cost is overcounted by about a third).
 - Projects come from each session's `workspace.yaml` `cwd`. Calls made by sub-agents show as "subagent"; there is no workflow or side-call split.
 - Store: `data/copilot_usage.jsonl` and `data/copilot_state.json` (same incremental rules as the Claude store). A broken Copilot store is reported and skipped; the Claude run still completes. If `~/.copilot/session-state` is gone, the stored history is still shown.
-- Refreshed whenever the collector runs (`/claude-usage` or the Claude Code `SessionEnd` hook); ending a Copilot CLI session does not trigger it.
+- Both tools refresh whenever the collector runs. For automatic updates after Copilot CLI sessions, install the optional user-level `sessionEnd` hook in [Setup, step 4](SETUP.md#4-optional-copilot-cli-auto-update).
+- No model allowlist is needed. The daily chart and model table list models individually when they have recorded usage in the selected source and date range.
 - Relies on Copilot CLI's local log format, which is undocumented too. Unknown token types and calls without `accounting.sequence` are reported with a `WARNING`; after a Copilot CLI update, those are the first thing to check.
 
 ## Notes
